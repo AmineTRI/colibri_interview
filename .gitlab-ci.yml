@@ -1,0 +1,140 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Assumptions
+#
+# This pipeline is written for teams using:
+#   - GitLab CI/CD
+#   - AWS S3 to store build artifacts and make the wheel accessible to
+#     Databricks clusters at job runtime
+#   - JFrog Artifactory as the internal Python package registry
+#
+# If the client setup is different (Azure Blob, Nexus, GitHub Packages…) the
+# publish jobs are the only things we need to swap out.
+#
+# Required CI/CD variables (set them in GitLab → Settings → CI/CD → Variables):
+#
+#   AWS_ACCESS_KEY_ID          }
+#   AWS_SECRET_ACCESS_KEY      } standard AWS credentials for the S3 uploads
+#   AWS_DEFAULT_REGION         }
+#   S3_WHEEL_BUCKET            S3 bucket name, e.g. "my-company-artifacts"
+#
+#   ARTIFACTORY_URL            base URL, e.g. "https://artifacts.my-company.com"
+#   ARTIFACTORY_REPO           PyPI repo name, e.g. "pypi-internal"
+#   ARTIFACTORY_USER           }
+#   ARTIFACTORY_PASSWORD       } service account credentials
+#
+# For Databricks deployment (only needed when DATABRICKS_DEPLOY == "true"):
+#   DATABRICKS_HOST            workspace URL, e.g. "https://adb-xxx.azuredatabricks.net"
+#   DATABRICKS_TOKEN           personal access token or service principal secret
+#   DATABRICKS_DEPLOY          set to "true" to trigger the deploy stage
+#   PIPELINE_ALERT_EMAIL       email address for job failure notifications
+# ─────────────────────────────────────────────────────────────────────────────
+
+stages:
+  - test
+  - build
+  - publish
+  - deploy
+
+# Most jobs run in a plain Python image with Poetry installed.
+# The S3 and Databricks jobs override this with their own images/setup.
+default:
+  image: python:3.11-slim
+  before_script:
+    - pip install poetry --quiet
+    - poetry config virtualenvs.in-project true
+
+# ── Test ──────────────────────────────────────────────────────────────────────
+
+test:
+  stage: test
+  # Spark needs a JVM — install it before anything else.
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq default-jre-headless
+    - pip install poetry --quiet
+    - poetry config virtualenvs.in-project true
+    - poetry install
+  script:
+    - poetry run pytest --junitxml=reports/test-results.xml
+  artifacts:
+    when: always
+    reports:
+      junit: reports/test-results.xml
+    expire_in: 30 days
+  cache:
+    key: "$CI_COMMIT_REF_SLUG-deps"
+    paths:
+      - .venv/
+      - ~/.ivy2/   # Delta Lake JARs downloaded on first run, reused after
+
+# ── Build ─────────────────────────────────────────────────────────────────────
+
+build:wheel:
+  stage: build
+  needs: [test]
+  script:
+    - poetry build
+  artifacts:
+    name: "wheel-$CI_COMMIT_SHORT_SHA"
+    paths:
+      - dist/*.whl
+    # Keep the wheel around for a week so downstream jobs can always grab it
+    # and so you can re-run publish/deploy without rebuilding.
+    expire_in: 1 week
+
+# ── Publish ───────────────────────────────────────────────────────────────────
+
+# Upload to S3 so Databricks clusters can pull the wheel at job runtime.
+# The path includes the branch slug so different branches don't clobber each other.
+publish:s3:
+  stage: publish
+  image: amazon/aws-cli
+  needs: [build:wheel]
+  before_script: []   # aws-cli image doesn't need Poetry
+  script:
+    - aws s3 cp dist/ s3://$S3_WHEEL_BUCKET/wheels/$CI_COMMIT_REF_SLUG/
+        --recursive --include "*.whl"
+    - echo "Wheel available at s3://$S3_WHEEL_BUCKET/wheels/$CI_COMMIT_REF_SLUG/"
+
+# Push to Artifactory so other teams can depend on this package normally via pip.
+publish:artifactory:
+  stage: publish
+  needs: [build:wheel]
+  script:
+    - pip install twine --quiet
+    - |
+      twine upload \
+        --repository-url "$ARTIFACTORY_URL/api/pypi/$ARTIFACTORY_REPO" \
+        --username "$ARTIFACTORY_USER" \
+        --password "$ARTIFACTORY_PASSWORD" \
+        --non-interactive \
+        dist/*.whl
+
+# ── Deploy ────────────────────────────────────────────────────────────────────
+
+# Create or update the Databricks job via Asset Bundles.
+#
+# This job only runs when you explicitly set DATABRICKS_DEPLOY=true —
+# useful for deploying from a specific branch (e.g. main) without
+# running it on every feature branch push.
+#
+# The bundle config lives in databricks/databricks.yml.
+# It references the wheel we just pushed to S3 and registers the job
+# in your Databricks workspace.
+deploy:databricks:
+  stage: deploy
+  needs: [publish:s3]
+  rules:
+    - if: '$DATABRICKS_DEPLOY == "true"'
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq curl unzip
+    # Install the Databricks CLI — the new one (v0.200+) that supports bundles.
+    # The old pip-installable databricks-cli doesn't have bundle support.
+    - curl -fsSL https://raw.githubusercontent.com/databricks/setup-databricks/v0/setup.sh | bash
+    - databricks --version
+  script:
+    # Tell the bundle where the freshly built wheel lives on S3.
+    # BUNDLE_VAR_ is the env prefix Databricks Asset Bundles use to inject variables.
+    - export BUNDLE_VAR_wheel_path="s3://$S3_WHEEL_BUCKET/wheels/$CI_COMMIT_REF_SLUG/colibri_pipeline-0.1.0-py3-none-any.whl"
+    - databricks bundle deploy --target production
+  environment:
+    name: databricks/production

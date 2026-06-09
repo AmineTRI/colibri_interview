@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+*.egg
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Poetry
+dist/
+
+# Testing & coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Delta Lake / Spark local output
+spark-warehouse/
+derby.log
+metastore_db/
+
+# Ivy cache (Delta JARs downloaded during tests)
+.ivy2/
+
+# IDE
+.idea/
+.vscode/
+*.iml
+
+# macOS
+.DS_Store
+
+# Jupyter
+.ipynb_checkpoints/

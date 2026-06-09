@@ -1,0 +1,84 @@
+# Databricks Asset Bundle — colibri-pipeline
+#
+# This file defines the bundle that gets deployed to Databricks via
+# `databricks bundle deploy`. It uses the Asset Bundles feature introduced
+# in Databricks CLI v0.200+.
+#
+# To deploy from your workstation:
+#
+#   databricks configure          # one-time auth setup
+#   databricks bundle deploy --target production
+#
+# In CI/CD the deploy:databricks job in .gitlab-ci.yml handles this.
+# The wheel path gets injected via the TF_VAR_wheel_path variable.
+#
+# Docs: https://docs.databricks.com/en/dev-tools/bundles/index.html
+
+bundle:
+  name: colibri-pipeline
+
+# The wheel path is different per environment — development might point to a
+# scratch S3 prefix, production points to a versioned release path.
+variables:
+  wheel_path:
+    description: "S3 path to the colibri-pipeline wheel to install on the cluster"
+    default: "s3://my-company-artifacts/wheels/main/colibri_pipeline-0.1.0-py3-none-any.whl"
+  data_input_path:
+    description: "Where to read turbine CSVs from (DBFS, S3, or Unity Catalog volume)"
+    default: "/Volumes/main/turbine_data/raw/readings"
+  output_base_path:
+    description: "Base path for Delta tables (cleaned_readings, daily_stats, anomalies)"
+    default: "/Volumes/main/turbine_data/processed"
+  alert_email:
+    description: "Email address for job failure alerts"
+    default: "data-engineering@my-company.com"
+
+targets:
+  # Local / dev target — useful when iterating without touching production.
+  # Point wheel_path and data paths at your personal scratch area.
+  # The workspace host is read from DATABRICKS_HOST in the environment,
+  # which the CLI picks up automatically — no need to hardcode it here.
+  development:
+    mode: development
+    variables:
+      wheel_path: "s3://my-company-artifacts/wheels/dev/colibri_pipeline-0.1.0-py3-none-any.whl"
+      data_input_path: "/Volumes/dev/turbine_data/raw/readings"
+      output_base_path: "/Volumes/dev/turbine_data/processed"
+
+  production:
+    mode: production
+    # wheel_path is injected by CI via BUNDLE_VAR_wheel_path so each deploy
+    # picks up the wheel built in that pipeline run — no hardcoded path here.
+
+resources:
+  jobs:
+    turbine_pipeline_job:
+      name: "colibri - Wind Turbine Pipeline"
+      description: "Cleans raw turbine readings, computes daily stats, and flags anomalies."
+
+      email_notifications:
+        on_failure:
+          - ${var.alert_email}
+
+      tasks:
+        - task_key: run_pipeline
+          python_wheel_task:
+            package_name: colibri_pipeline
+            entry_point: run-turbine-pipeline
+          libraries:
+            - whl: ${var.wheel_path}
+          new_cluster:
+            spark_version: "14.3.x-scala2.12"
+            node_type_id: "m5d.xlarge"
+            num_workers: 2
+            spark_env_vars:
+              TURBINE_DATA_DIR: ${var.data_input_path}
+              TURBINE_OUTPUT_PATH: ${var.output_base_path}
+              TURBINE_OUTLIER_MULTIPLIER: "1.5"
+              TURBINE_ANOMALY_THRESHOLD: "2.0"
+
+      # Run daily at 2 AM UTC — adjust to fit when your data lands.
+      schedule:
+        quartz_cron_expression: "0 0 2 * * ?"
+        timezone_id: "UTC"
+        pause_status: UNPAUSED

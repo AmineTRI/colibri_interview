@@ -1,0 +1,71 @@
+{
+  "_comment": [
+    "This file is the raw Jobs API payload for the turbine pipeline job.",
+    "You can POST it directly to the Databricks REST API if you prefer",
+    "not to use Asset Bundles:",
+    "",
+    "  curl -X POST $DATABRICKS_HOST/api/2.1/jobs/create \\",
+    "       -H 'Authorization: Bearer $DATABRICKS_TOKEN' \\",
+    "       -H 'Content-Type: application/json' \\",
+    "       -d @databricks/job.json",
+    "",
+    "Replace the placeholder values (wheel path, email, paths) before posting.",
+    "The Asset Bundle in databricks.yml references this shape but injects the",
+    "right values for each target environment."
+  ],
+  "name": "colibri - Wind Turbine Pipeline",
+  "description": "Cleans raw turbine readings, computes daily stats, and flags anomalies. Writes to Delta tables under the configured output path.",
+  "email_notifications": {
+    "on_failure": [
+      "data-engineering@my-company.com"
+    ],
+    "no_alert_for_skipped_runs": true
+  },
+  "timeout_seconds": 3600,
+  "max_concurrent_runs": 1,
+  "schedule": {
+    "quartz_cron_expression": "0 0 2 * * ?",
+    "timezone_id": "UTC",
+    "pause_status": "UNPAUSED"
+  },
+  "tasks": [
+    {
+      "task_key": "run_pipeline",
+      "description": "Run the full turbine pipeline — ingest, clean, stats, anomalies, Delta write.",
+      "python_wheel_task": {
+        "package_name": "colibri_pipeline",
+        "entry_point": "run-turbine-pipeline"
+      },
+      "libraries": [
+        {
+          "whl": "s3://my-company-artifacts/wheels/main/colibri_pipeline-0.1.0-py3-none-any.whl"
+        }
+      ],
+      "new_cluster": {
+        "spark_version": "14.3.x-scala2.12",
+        "node_type_id": "m5d.xlarge",
+        "num_workers": 2,
+        "aws_attributes": {
+          "availability": "SPOT_WITH_FALLBACK",
+          "spot_bid_price_percent": 100
+        },
+        "spark_env_vars": {
+          "TURBINE_DATA_DIR": "/Volumes/main/turbine_data/raw/readings",
+          "TURBINE_OUTPUT_PATH": "/Volumes/main/turbine_data/processed",
+          "TURBINE_OUTLIER_MULTIPLIER": "1.5",
+          "TURBINE_ANOMALY_THRESHOLD": "2.0"
+        },
+        "spark_conf": {
+          "spark.databricks.delta.preview.enabled": "true"
+        }
+      },
+      "retry_on_timeout": false,
+      "max_retries": 1,
+      "min_retry_interval_millis": 300000
+    }
+  ],
+  "tags": {
+    "team": "data-engineering",
+    "project": "colibri-pipeline"
+  }
+}

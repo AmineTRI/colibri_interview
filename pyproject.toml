@@ -1,0 +1,40 @@
+[tool.poetry]
+name = "colibri-pipeline"
+version = "0.1.0"
+description = "Wind turbine data processing pipeline (PySpark / Delta Lake)"
+authors = ["Amine Tayari <amine.tayari.ept@gmail.com>"]
+readme = "README.md"
+packages = [{include = "colibri_pipeline"}]
+
+# This is the entry point Databricks uses for the python_wheel_task.
+# It reads config from spark_env_vars so there's no CLI argument parsing.
+[tool.poetry.scripts]
+run-turbine-pipeline = "colibri_pipeline.entrypoint:main"
+
+[tool.poetry.dependencies]
+python = "^3.11"
+# pyspark and delta-spark are already on the cluster — marking them optional
+# keeps them out of the wheel's install requirements so Databricks doesn't
+# try to reinstall them over its own runtime versions.
+pyspark = {version = "^3.5", optional = true}
+delta-spark = {version = "^3.2", optional = true}
+
+[tool.poetry.extras]
+local = ["pyspark", "delta-spark"]
+
+[tool.poetry.group.dev.dependencies]
+pytest = "^8.0"
+pytest-cov = "^5.0"
+pyspark = "^3.5"
+delta-spark = "^3.2"
+
+[build-system]
+requires = ["poetry-core"]
+build-backend = "poetry.core.masonry.api"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--cov=colibri_pipeline --cov-report=term-missing -v"
+
+[tool.coverage.run]
+omit = ["tests/*"]
